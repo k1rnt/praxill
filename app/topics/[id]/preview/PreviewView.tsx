@@ -39,6 +39,28 @@ export default function PreviewView({
   // text either.
   const isFailed = !isGenerating && !map && !fallbackRaw.trim();
 
+  // Local state is seeded from props once, so a router.refresh() does not
+  // reach it: every server update has to come through here.
+  function applyTopic(next: Topic) {
+    setTopic(next);
+    if (next.knowledge_map_markdown) {
+      setFallbackRaw(next.knowledge_map_markdown);
+      setMap(parseKnowledgeMap(next.knowledge_map_markdown));
+    }
+  }
+
+  async function reloadTopic(): Promise<Topic | null> {
+    try {
+      const res = await fetch(`/api/topics/${topic.id}`);
+      if (!res.ok) return null;
+      const data = (await res.json()) as { topic: Topic };
+      applyTopic(data.topic);
+      return data.topic;
+    } catch {
+      return null;
+    }
+  }
+
   // Poll while codex is in flight. Survives the user backgrounding the tab
   // (we keep the request alive only briefly server-side; the codex child
   // runs independently).
@@ -54,12 +76,7 @@ export default function PreviewView({
           topic: Topic;
         };
         if (cancelled) return;
-        setTopic(data.topic);
-        if (data.topic.knowledge_map_markdown) {
-          setFallbackRaw(data.topic.knowledge_map_markdown);
-          const parsed = parseKnowledgeMap(data.topic.knowledge_map_markdown);
-          setMap(parsed);
-        }
+        applyTopic(data.topic);
       } catch {
         // try again next tick
       }
@@ -104,21 +121,32 @@ export default function PreviewView({
     if (retrying) return;
     setRetrying(true);
     setError(null);
+    // retry-draft holds the request open until codex finishes, which can take
+    // minutes, and Cloudflare cuts proxied requests off after 100 s. Switch to
+    // the generating panel right away so the poll tracks the run, and take
+    // the response as a shortcut rather than the only way to see the result.
+    setTopic((t) => ({ ...t, codex_lock: t.codex_lock ?? "pending" }));
     try {
       const res = await fetch(`/api/topics/${topic.id}/retry-draft`, {
         method: "POST",
       });
       const data = (await res.json()) as { topic?: Topic; error?: string };
-      if (!res.ok) {
-        setError(data.error ?? "再生成に失敗しました");
-        setRetrying(false);
-        return;
+      if (data.topic) {
+        applyTopic(data.topic);
+      } else if (!res.ok && !(await reloadTopic())) {
+        // Can't see the server state: drop the optimistic lock so the
+        // retry button comes back instead of polling forever.
+        setTopic((t) => ({ ...t, codex_lock: null }));
       }
-      router.refresh();
-      // Don't clear `retrying` — let the page reload reset it. Keeps the
-      // button disabled while the new HTML streams in.
+      if (!res.ok) setError(data.error ?? "再生成に失敗しました");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "ネットワークエラー");
+      // Usually the proxy timing out while codex is still running: only
+      // report it if the server says the run is over.
+      const current = await reloadTopic();
+      if (!current || current.codex_lock === null) {
+        setError(err instanceof Error ? err.message : "ネットワークエラー");
+      }
+    } finally {
       setRetrying(false);
     }
   }
